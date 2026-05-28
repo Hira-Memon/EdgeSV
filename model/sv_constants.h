@@ -1,6 +1,6 @@
 // Speaker Verification constants for MCU
 // Trained on LibriSpeech (200 speakers) with ArcFace
-// EER: 8.64%
+// EER: 14.00%
 
 #ifndef SV_CONSTANTS_H
 #define SV_CONSTANTS_H
@@ -14,17 +14,17 @@
 #define SV_EMBEDDING_DIM  64
 
 // Verification threshold
-#define SV_THRESHOLD      0.283823f
+#define SV_THRESHOLD      0.301011f
 
 // Input/output types: float32 (hybrid quantization)
 // L2-normalize embeddings on MCU before cosine similarity
 
 const float sv_mfcc_mean[13] = {
-  -227.217819f, 53.734989f, 5.162707f, 19.030704f, 1.191424f, 2.294849f, -2.140976f, -1.425549f, 0.262925f, -0.462845f, -0.797954f, -0.527156f, 0.064623f
+  -225.691025f, 54.012989f, 5.561700f, 18.542576f, 1.352462f, 2.258013f, -1.936643f, -1.238586f, -0.136781f, -0.735984f, -0.581779f, -0.700054f, 0.279575f
 };
 
 const float sv_mfcc_std[13] = {
-  80.086189f, 42.385296f, 21.169357f, 18.887819f, 14.837342f, 11.377822f, 10.921203f, 9.850004f, 8.587707f, 8.024467f, 6.915921f, 6.969267f, 6.404051f
+  78.385002f, 41.852871f, 21.372351f, 18.544441f, 14.913696f, 11.755441f, 10.783497f, 9.909801f, 8.541470f, 7.969756f, 6.994083f, 7.104072f, 6.309667f
 };
 
 #endif // SV_CONSTANTS_H
