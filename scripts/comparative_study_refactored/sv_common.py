@@ -1,0 +1,677 @@
+"""
+sv_common.py
+============================================================================
+Shared utilities for the four Speaker Verification experiment notebooks:
+    - 1D_ArcFace
+    - 1D_CNN_Classifier   (1D + Softmax)
+    - tinySV_retrain      (2D + Softmax)
+    - tinySV_with_ArcFace_retrain (2D + ArcFace)
+
+Consolidates the code that was previously copy-pasted across all four:
+    * CONFIG constants
+    * MFCC extraction
+    * dataset loading + caching
+    * train/val split + normalisation
+    * the ArcFace layer
+    * embedding extraction + cosine/best-match scoring
+    * EER / AUC / Accuracy / F1 evaluation (full Table 4)
+    * inference-time benchmarking (Colab CPU)
+
+USAGE (top of each notebook, after %pip install + drive.mount):
+    from sv_common import *
+    cfg = SVConfig()                 # defaults match your current notebooks
+    # ...or override per experiment, e.g. cfg = SVConfig(EMBEDDING_DIM=64)
+
+Each notebook then only contains: (1) its model-building cell,
+(2) its training cell, (3) calls into this module for eval + timing.
+============================================================================
+"""
+
+import os
+import pickle
+import random
+import time
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import List, Dict, Optional
+
+import numpy as np
+import pandas as pd
+import librosa
+import tensorflow as tf
+from tensorflow import keras
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import (
+    roc_curve, auc as sklearn_auc, accuracy_score, f1_score
+)
+
+try:
+    from datasets import load_dataset
+except Exception:
+    load_dataset = None  # only needed when (re)building the cache
+
+
+# ============================================================================
+# 1. CONFIG  — single source of truth for all four notebooks
+# ============================================================================
+
+@dataclass
+class SVConfig:
+    # Feature parameters
+    N_MFCC: int = 13
+    N_FRAMES: int = 80          # ~1s at 16kHz
+    EMBEDDING_DIM: int = 64
+    SAMPLE_RATE: int = 16000
+    N_FFT: int = 400            # 25ms window
+    HOP_LENGTH: int = 160       # 10ms hop
+    N_MELS: int = 40
+
+    # Dataset parameters
+    MAX_SPEAKERS: int = 200
+    MAX_UTTS_PER_SPEAKER: int = 50
+    MIN_UTTS: int = 10
+    dataset_split: str = "train.100"
+
+    # Training parameters
+    BATCH_SIZE: int = 64
+    EPOCHS: int = 150
+    LEARNING_RATE: float = 0.0005
+
+    # ArcFace parameters (ignored by softmax notebooks)
+    ARCFACE_SCALE: float = 30.0
+    ARCFACE_MARGIN: float = 0.35
+
+    # Reproducibility
+    SEED: int = 42
+
+    # Cache location
+    CACHE_DIR: str = "/content/drive/MyDrive/thesis_cache"
+
+    @property
+    def cache_file(self) -> str:
+        return (f"{self.CACHE_DIR}/librispeech_train100_"
+                f"sp{self.MAX_SPEAKERS}_utt{self.MAX_UTTS_PER_SPEAKER}_"
+                f"mfcc{self.N_MFCC}_fr{self.N_FRAMES}.pkl")
+
+    def seed_everything(self):
+        random.seed(self.SEED)
+        np.random.seed(self.SEED)
+        tf.random.set_seed(self.SEED)
+
+
+# ============================================================================
+# 2. MFCC EXTRACTION  (identical to all four notebooks)
+# ============================================================================
+
+def extract_mfcc_from_audio(audio_array, sr, target_sr=16000, n_mfcc=13,
+                            n_fft=400, hop_length=160, n_mels=40, n_frames=80,
+                            random_crop=True):
+    """
+    Extract fixed-length MFCC features from audio.
+    Returns: (n_frames, n_mfcc) numpy array.
+
+    NOTE: random_crop=True matches the TRAINING pipeline (random window).
+    For deterministic evaluation you may pass random_crop=False to take a
+    centre crop instead — but to reproduce your existing results, leave it True.
+    """
+    audio = np.array(audio_array, dtype=np.float32)
+
+    if sr != target_sr:
+        audio = librosa.resample(audio, orig_sr=sr, target_sr=target_sr)
+
+    if np.max(np.abs(audio)) > 0:
+        audio = audio / np.max(np.abs(audio))
+
+    mfccs = librosa.feature.mfcc(
+        y=audio, sr=target_sr,
+        n_mfcc=n_mfcc, n_fft=n_fft,
+        hop_length=hop_length, n_mels=n_mels
+    ).T  # -> (time, n_mfcc)
+
+    if mfccs.shape[0] >= n_frames:
+        if random_crop:
+            start = np.random.randint(0, mfccs.shape[0] - n_frames + 1)
+        else:
+            start = (mfccs.shape[0] - n_frames) // 2
+        mfccs = mfccs[start:start + n_frames]
+    else:
+        pad_amount = n_frames - mfccs.shape[0]
+        mfccs = np.pad(mfccs, ((0, pad_amount), (0, 0)), mode='constant')
+
+    return mfccs
+
+
+# ============================================================================
+# 3. DATASET LOADING + CACHE
+# ============================================================================
+
+def save_cache(data, path):
+    with open(path, 'wb') as f:
+        pickle.dump(data, f)
+    print(f"Saved cache to {path}")
+
+
+def load_cache(path):
+    with open(path, 'rb') as f:
+        data = pickle.load(f)
+    print(f"Loaded cache from {path}")
+    return data
+
+
+def load_or_build_dataset(cfg: SVConfig):
+    """
+    Loads the cached training features if present, otherwise streams
+    LibriSpeech train.100 from HuggingFace and builds + caches them.
+
+    Returns: (features, labels, speaker_ids)
+    """
+    os.makedirs(cfg.CACHE_DIR, exist_ok=True)
+
+    if os.path.exists(cfg.cache_file):
+        cached = load_cache(cfg.cache_file)
+        features, labels = cached['features'], cached['labels']
+        speaker_ids = cached['speaker_ids']
+        print(f"Loaded from cache: {len(speaker_ids)} speakers, "
+              f"{len(features)} utterances")
+        return features, labels, speaker_ids
+
+    if load_dataset is None:
+        raise RuntimeError("datasets not installed and no cache found.")
+
+    print("Streaming LibriSpeech train.100 from HuggingFace...")
+    dataset = load_dataset("openslr/librispeech_asr", "clean",
+                           split=cfg.dataset_split, streaming=True)
+
+    speaker_data = defaultdict(list)
+    speaker_label_map = {}
+    next_label = 0
+    total_processed = total_errors = 0
+
+    for sample in dataset:
+        speaker_id = str(sample['speaker_id'])
+
+        if speaker_id not in speaker_label_map:
+            if len(speaker_label_map) >= cfg.MAX_SPEAKERS:
+                if all(len(speaker_data[sid]) >= cfg.MAX_UTTS_PER_SPEAKER
+                       for sid in speaker_label_map):
+                    break
+                continue
+            speaker_label_map[speaker_id] = next_label
+            next_label += 1
+
+        if len(speaker_data[speaker_id]) >= cfg.MAX_UTTS_PER_SPEAKER:
+            continue
+
+        try:
+            audio_info = sample['audio']
+            if len(audio_info['array']) / audio_info['sampling_rate'] < 1.0:
+                continue
+            mfccs = extract_mfcc_from_audio(
+                audio_info['array'], audio_info['sampling_rate'],
+                target_sr=cfg.SAMPLE_RATE, n_mfcc=cfg.N_MFCC,
+                n_fft=cfg.N_FFT, hop_length=cfg.HOP_LENGTH,
+                n_mels=cfg.N_MELS, n_frames=cfg.N_FRAMES)
+            speaker_data[speaker_id].append(mfccs)
+            total_processed += 1
+        except Exception as e:
+            total_errors += 1
+            if total_errors <= 3:
+                print(f"  Error: {e}")
+            continue
+
+        if total_processed % 200 == 0:
+            n_complete = sum(1 for sid in speaker_data
+                             if len(speaker_data[sid]) >= cfg.MAX_UTTS_PER_SPEAKER)
+            print(f"  {total_processed} utts | {len(speaker_label_map)} speakers "
+                  f"| {n_complete} complete")
+
+    # Build arrays, dropping speakers with too few utterances
+    all_features, all_labels, speaker_ids = [], [], []
+    for speaker_id, label in sorted(speaker_label_map.items(), key=lambda x: x[1]):
+        utts = speaker_data[speaker_id]
+        if len(utts) < cfg.MIN_UTTS:
+            continue
+        speaker_ids.append(speaker_id)
+        new_label = len(speaker_ids) - 1
+        for mfcc in utts:
+            all_features.append(mfcc)
+            all_labels.append(new_label)
+
+    features = np.array(all_features, dtype=np.float32)
+    labels = np.array(all_labels, dtype=np.int32)
+    save_cache({'features': features, 'labels': labels,
+                'speaker_ids': speaker_ids}, cfg.cache_file)
+    print(f"Built dataset: {len(speaker_ids)} speakers, {len(features)} utterances")
+    return features, labels, speaker_ids
+
+
+def split_and_normalize(features, labels, cfg: SVConfig):
+    """
+    Train/val split + per-coefficient normalisation using TRAIN stats.
+    Returns: X_train, X_val, y_train, y_val, mfcc_mean, mfcc_std
+    """
+    X_train, X_val, y_train, y_val = train_test_split(
+        features, labels, test_size=0.2, random_state=cfg.SEED, stratify=labels)
+
+    mfcc_mean = X_train.mean(axis=(0, 1))
+    mfcc_std = X_train.std(axis=(0, 1)) + 1e-8
+
+    X_train = (X_train - mfcc_mean) / mfcc_std
+    X_val = (X_val - mfcc_mean) / mfcc_std
+
+    print(f"Train: {X_train.shape[0]}, Val: {X_val.shape[0]} | "
+          f"post-norm mean {X_train.mean():.4f}, std {X_train.std():.4f}")
+    return X_train, X_val, y_train, y_val, mfcc_mean, mfcc_std
+
+
+# ============================================================================
+# 4. ARCFACE LAYER  (used by the two ArcFace notebooks)
+# ============================================================================
+
+class ArcFaceLayer(keras.layers.Layer):
+    """Additive Angular Margin (ArcFace) head.
+
+    Call with labels during TRAINING (applies the angular margin),
+    or with labels=None for plain cosine logits (use for honest accuracy
+    reporting and at inference time).
+    """
+    def __init__(self, n_classes, scale=30.0, margin=0.35, **kwargs):
+        super().__init__(**kwargs)
+        self.n_classes = n_classes
+        self.scale = scale
+        self.margin = margin
+
+    def build(self, input_shape):
+        self.W = self.add_weight(
+            name="arcface_W", shape=(input_shape[-1], self.n_classes),
+            initializer="glorot_uniform", trainable=True)
+
+    def call(self, embeddings, labels=None):
+        x = tf.nn.l2_normalize(embeddings, axis=1)
+        W = tf.nn.l2_normalize(self.W, axis=0)
+        cos = tf.matmul(x, W)                       # cosine logits
+        if labels is None:
+            return self.scale * cos
+        theta = tf.acos(tf.clip_by_value(cos, -1.0 + 1e-7, 1.0 - 1e-7))
+        target = tf.cos(theta + self.margin)
+        onehot = tf.one_hot(tf.cast(labels, tf.int32), depth=self.n_classes)
+        logits = tf.where(tf.cast(onehot, tf.bool), target, cos)
+        return self.scale * logits
+
+    def get_config(self):
+        cfg = super().get_config()
+        cfg.update(dict(n_classes=self.n_classes,
+                        scale=self.scale, margin=self.margin))
+        return cfg
+
+
+# ============================================================================
+# 5. EMBEDDING EXTRACTION + SCORING
+# ============================================================================
+
+def cosine_sim(a, b):
+    return np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-8)
+
+
+def best_match_score(test_emb, enrolled_embs):
+    """TinySV ASV: max cosine similarity vs all enrolled vectors."""
+    return max(cosine_sim(test_emb, e) for e in enrolled_embs)
+
+
+def load_test_clean_embeddings(dvector_model, mfcc_mean, mfcc_std, cfg: SVConfig,
+                               random_crop=False):
+    """
+    Streams LibriSpeech test-clean (unseen speakers), extracts MFCCs,
+    normalises with TRAIN stats, and returns L2-normalised embeddings.
+
+    Returns: emb_test (N, D), y_test (N,), n_speakers
+    """
+    if load_dataset is None:
+        raise RuntimeError("datasets not installed.")
+
+    print("Loading LibriSpeech test-clean (unseen speakers)...")
+    test_dataset = load_dataset("openslr/librispeech_asr", "clean",
+                                split="test", streaming=True)
+
+    test_speaker_data = defaultdict(list)
+    for sample in test_dataset:
+        sid = str(sample['speaker_id'])
+        try:
+            audio_array = sample['audio']['array']
+            sr = sample['audio']['sampling_rate']
+            if len(audio_array) / sr < 1.0:
+                continue
+            mfccs = extract_mfcc_from_audio(
+                audio_array, sr, target_sr=cfg.SAMPLE_RATE, n_mfcc=cfg.N_MFCC,
+                n_fft=cfg.N_FFT, hop_length=cfg.HOP_LENGTH, n_mels=cfg.N_MELS,
+                n_frames=cfg.N_FRAMES, random_crop=random_crop)
+            mfccs = (mfccs - mfcc_mean) / mfcc_std
+            test_speaker_data[sid].append(mfccs)
+        except Exception:
+            continue
+
+    speaker_ids = list(test_speaker_data.keys())
+    X_test, y_test = [], []
+    for i, sid in enumerate(speaker_ids):
+        for mfcc in test_speaker_data[sid]:
+            X_test.append(mfcc)
+            y_test.append(i)
+    X_test = np.array(X_test, dtype=np.float32)
+    y_test = np.array(y_test, dtype=np.int32)
+    print(f"Test set: {len(X_test)} utterances from {len(speaker_ids)} speakers")
+
+    # 2D models expect a trailing channel dim (N, F, M, 1); 1D models don't.
+    try:
+        needs_channel = (len(dvector_model.input_shape) == 4)
+    except Exception:
+        needs_channel = False
+    X_in = X_test[..., np.newaxis] if needs_channel else X_test
+
+    emb = dvector_model.predict(X_in, batch_size=128, verbose=1)
+    emb = emb / (np.linalg.norm(emb, axis=1, keepdims=True) + 1e-8)
+    return emb, y_test, len(speaker_ids)
+
+
+# ============================================================================
+# 6. FULL TABLE 4 EVALUATION  (Accuracy, F1, EER, AUC)
+# ============================================================================
+
+def _per_speaker_trials(emb_test, y_test, spk, n, balance=True,
+                        impostor_ratio=1, seed=42):
+    """Build (scores, labels) for one enrolled speaker with n enrollment utts.
+
+    Returns None if the speaker has <= n utterances (can't enroll + query).
+
+    balance=True (default) samples a balanced impostor set: `impostor_ratio`
+    impostor (negative) trials per genuine (positive) trial. This matches the
+    standard SV evaluation protocol used by the TinySV paper. Without it, the
+    ~1:40 genuine:impostor ratio on test-clean makes F1/precision meaningless
+    (EER and AUC are rate-based and unaffected either way).
+
+    balance=False reproduces the old all-impostors behaviour.
+    """
+    spk_idx = np.where(y_test == spk)[0]
+    if len(spk_idx) <= n:
+        return None
+
+    enrolled = emb_test[spk_idx[:n]]
+    enrolled_set = set(spk_idx[:n].tolist())
+
+    pos_idx = [i for i in spk_idx if i not in enrolled_set]          # genuine
+    neg_idx = [i for i in range(len(y_test)) if y_test[i] != spk]    # impostor
+
+    if balance:
+        rng = np.random.default_rng(seed + int(spk))
+        n_neg = min(len(neg_idx), impostor_ratio * len(pos_idx))
+        neg_idx = rng.choice(neg_idx, size=n_neg, replace=False).tolist()
+
+    query_idx = pos_idx + neg_idx
+    scores = np.array([best_match_score(emb_test[i], enrolled) for i in query_idx])
+    labels = np.array([1 if y_test[i] == spk else 0 for i in query_idx])
+    return scores, labels
+
+
+def find_global_tau_on_val(emb_val, y_val, n):
+    """
+    Compute a single global threshold tau at the EER operating point on the
+    VALIDATION set, using the SAME n-enrollment best-match protocol used on test.
+
+    Validation here = the held-out 20% split of the TRAINING speakers (seen
+    speakers). Trials are pooled across all validation speakers that can supply
+    more than n utterances, then the EER threshold of the pooled ROC is returned.
+
+    This is the paper-faithful "set tau on validation, apply to test" recipe,
+    adapted to the unseen-speaker test protocol (a single global tau rather than
+    a per-speaker one, since validation and test speakers do not correspond).
+
+    Returns: float tau, or None if no validation speaker has > n utterances
+    (e.g. n=16 is typically unsupported, as val has ~10 utts/speaker).
+    """
+    speakers = np.unique(y_val)
+    all_scores, all_labels = [], []
+    for spk in speakers:
+        trial = _per_speaker_trials(emb_val, y_val, spk, n)
+        if trial is None:
+            continue
+        scores, labels = trial
+        all_scores.append(scores)
+        all_labels.append(labels)
+
+    if not all_scores:
+        return None
+    scores = np.concatenate(all_scores)
+    labels = np.concatenate(all_labels)
+    if labels.sum() == 0 or labels.sum() == len(labels):
+        return None
+
+    fpr, tpr, thr = roc_curve(labels, scores)
+    fnr = 1 - tpr
+    eer_idx = np.nanargmin(np.abs(fnr - fpr))
+    return float(thr[eer_idx])
+
+
+def evaluate_full_table4(emb_test, y_test, n_values=(1, 8, 16), label="",
+                         threshold_mode="eer_on_test",
+                         emb_val=None, y_val=None):
+    """
+    Computes Accuracy, F1, EER, AUC averaged over enrolled speakers, for each
+    n in n_values — matching the structure of TinySV's Table 4.
+
+    EER and AUC are threshold-FREE and are therefore IDENTICAL regardless of
+    threshold_mode. Only Accuracy and F1 depend on the threshold tau:
+
+    threshold_mode:
+      "eer_on_test" : tau = per-speaker EER threshold on the test trials
+                      (EER operating point; needs no extra data). Default.
+      "global_tau"  : tau = single global EER threshold computed on the
+                      VALIDATION set for that n, then applied to test
+                      (paper-faithful). Requires emb_val and y_val. If the
+                      validation set cannot support a given n (too few utts
+                      per speaker), that n FALLS BACK to "eer_on_test" with a
+                      printed warning, so the table is never silently wrong.
+
+    Returns a pandas DataFrame, one row per n. In "global_tau" mode the table
+    also carries 'tau' and 'tau_source' columns for transparency.
+    """
+    if threshold_mode == "global_tau" and (emb_val is None or y_val is None):
+        raise ValueError("threshold_mode='global_tau' requires emb_val and y_val.")
+
+    speakers = np.unique(y_test)
+    rows = []
+    for n in n_values:
+        # --- decide the threshold strategy for this n ---
+        tau_global, tau_source = None, "eer_on_test"
+        if threshold_mode == "global_tau":
+            tau_global = find_global_tau_on_val(emb_val, y_val, n)
+            if tau_global is None:
+                print(f"  [warn] n={n}: validation set cannot support {n} "
+                      f"enrollment utts; falling back to EER-on-test for Acc/F1.")
+                tau_source = "eer_on_test (fallback)"
+            else:
+                tau_source = "global_tau (val)"
+
+        acc_l, f1_l, eer_l, auc_l, used = [], [], [], [], 0
+        for spk in speakers:
+            trial = _per_speaker_trials(emb_test, y_test, spk, n)
+            if trial is None:
+                continue
+            scores, labels = trial
+            if labels.sum() == 0 or labels.sum() == len(labels):
+                continue  # need both classes present
+
+            # EER + AUC are threshold-free (same in both modes)
+            fpr, tpr, thr = roc_curve(labels, scores)
+            fnr = 1 - tpr
+            eer_idx = np.nanargmin(np.abs(fnr - fpr))
+            eer = float(np.mean([fpr[eer_idx], fnr[eer_idx]]))
+            roc_auc = float(sklearn_auc(fpr, tpr))
+
+            # Accuracy + F1 use either the global val-tau or the test EER-tau
+            tau = tau_global if tau_global is not None else thr[eer_idx]
+            preds = (scores > tau).astype(int)
+
+            acc_l.append(accuracy_score(labels, preds))
+            f1_l.append(f1_score(labels, preds, zero_division=0))
+            eer_l.append(eer)
+            auc_l.append(roc_auc)
+            used += 1
+
+        row = dict(n=n, accuracy=np.mean(acc_l), f1=np.mean(f1_l),
+                   eer=np.mean(eer_l), auc=np.mean(auc_l), n_speakers=used) \
+              if used > 0 else \
+              dict(n=n, accuracy=np.nan, f1=np.nan, eer=np.nan, auc=np.nan,
+                   n_speakers=0)
+        if used == 0:
+            print(f"  [warn] n={n}: no test speaker has more than {n} "
+                  f"utterances — row reported as N/A (like n=64 on test-clean).")
+        if threshold_mode == "global_tau":
+            row["tau"] = tau_global if tau_global is not None else np.nan
+            row["tau_source"] = tau_source
+        rows.append(row)
+
+    df = pd.DataFrame(rows)
+    print(f"\n{'='*70}\nTable 4 — {label}  [threshold: {threshold_mode}]\n{'='*70}")
+    fmt = {'accuracy': '{:.3f}'.format, 'f1': '{:.3f}'.format,
+           'eer': '{:.1%}'.format, 'auc': '{:.3f}'.format}
+    if 'tau' in df.columns:
+        fmt['tau'] = '{:.4f}'.format
+    print(df.to_string(index=False, formatters=fmt))
+    return df
+
+
+def combine_table4(named_dfs: Dict[str, pd.DataFrame]):
+    """Stack multiple model DataFrames into one tidy comparison table.
+    named_dfs: {"1D + ArcFace": df1, "TinySV + Softmax": df2, ...}
+    """
+    out = []
+    for name, df in named_dfs.items():
+        d = df.copy()
+        d.insert(0, "model", name)
+        out.append(d)
+    combined = pd.concat(out, ignore_index=True)
+    return combined.sort_values(["n", "model"]).reset_index(drop=True)
+
+
+# ============================================================================
+# 7. INFERENCE-TIME BENCHMARK  (Colab CPU)
+# ============================================================================
+
+def benchmark_inference_cpu(model, input_shape, n_warmup=10, n_runs=200,
+                            force_cpu=True, label=""):
+    """
+    Measures average single-sample inference time for `model` on CPU.
+    input_shape: shape of ONE sample WITHOUT batch dim, e.g. (80, 13)
+                 for 1D models or (80, 13, 1) for 2D models.
+
+    Returns dict with mean_ms, std_ms, p50_ms, p95_ms.
+    """
+    device = '/CPU:0' if force_cpu else None
+    x = np.random.randn(1, *input_shape).astype(np.float32)
+
+    def _predict():
+        return model(x, training=False)
+
+    ctx = tf.device(device) if device else _nullcontext()
+    with ctx:
+        for _ in range(n_warmup):      # warm up (graph build, caches)
+            _predict()
+        times = []
+        for _ in range(n_runs):
+            t0 = time.perf_counter()
+            _predict()
+            times.append((time.perf_counter() - t0) * 1000.0)  # ms
+
+    times = np.array(times)
+    res = dict(label=label, mean_ms=float(times.mean()),
+               std_ms=float(times.std()), p50_ms=float(np.percentile(times, 50)),
+               p95_ms=float(np.percentile(times, 95)), n_runs=n_runs)
+    print(f"[{label}] mean {res['mean_ms']:.3f} ms  "
+          f"(std {res['std_ms']:.3f}, p50 {res['p50_ms']:.3f}, "
+          f"p95 {res['p95_ms']:.3f}) over {n_runs} runs")
+    return res
+
+
+class _nullcontext:
+    def __enter__(self): return None
+    def __exit__(self, *a): return False
+
+
+# ----------------------------------------------------------------------------
+# Robust variants used by the standalone inference-timing notebook
+# ----------------------------------------------------------------------------
+
+def benchmark_keras_cpu(model, input_shape, n_warmup=10, n_runs=200, label=""):
+    """
+    Time a Keras model's single-sample inference on CPU — works even inside a
+    GPU runtime by CLONING the weights into a CPU-resident copy of the model.
+    This is the reliable way to get a CPU number without restarting Colab.
+    """
+    with tf.device('/CPU:0'):
+        cpu_model = keras.models.clone_model(model)
+        cpu_model.set_weights(model.get_weights())
+        x = tf.constant(np.random.randn(1, *input_shape).astype(np.float32))
+        for _ in range(n_warmup):
+            _ = cpu_model(x, training=False)
+        ts = []
+        for _ in range(n_runs):
+            t0 = time.perf_counter()
+            _ = cpu_model(x, training=False)
+            ts.append((time.perf_counter() - t0) * 1000.0)
+    ts = np.array(ts)
+    res = dict(label=label, backend="keras-cpu", mean_ms=float(ts.mean()),
+               std_ms=float(ts.std()), p50_ms=float(np.percentile(ts, 50)),
+               p95_ms=float(np.percentile(ts, 95)), n_runs=n_runs)
+    print(f"[keras-cpu] {label:18s} mean {res['mean_ms']:.3f} ms  "
+          f"(p50 {res['p50_ms']:.3f}, p95 {res['p95_ms']:.3f})")
+    return res
+
+
+def convert_to_tflite_dynamic(model, out_path):
+    """
+    Convert a Keras model to a dynamic-range-quantized TFLite model:
+    INT8 weights, float activations, float32 I/O. This matches the 'hybrid'
+    quantization used for the on-device deployment, and needs no representative
+    dataset. Saves to out_path, returns the model bytes.
+    """
+    converter = tf.lite.TFLiteConverter.from_keras_model(model)
+    converter.optimizations = [tf.lite.Optimize.DEFAULT]
+    tfl = converter.convert()
+    with open(out_path, 'wb') as f:
+        f.write(tfl)
+    print(f"  TFLite saved: {out_path}  ({len(tfl)/1024:.1f} KB)")
+    return tfl
+
+
+def benchmark_tflite(tflite_path, n_warmup=10, n_runs=200, label=""):
+    """
+    Time a TFLite model's single-sample inference via the interpreter (CPU).
+    INT8 is what actually runs on the microcontroller, so this is the closest
+    Colab proxy to on-device latency. Input shape is read from the model.
+    """
+    interp = tf.lite.Interpreter(model_path=tflite_path)
+    inp = interp.get_input_details()[0]
+    shape = list(inp['shape']); shape[0] = 1
+    interp.resize_tensor_input(inp['index'], shape)
+    interp.allocate_tensors()
+    inp = interp.get_input_details()[0]
+    out = interp.get_output_details()[0]
+
+    x = np.random.randn(*inp['shape']).astype(np.float32)
+    if inp['dtype'] != np.float32:        # full-int8 case (not used by dynamic PTQ)
+        x = x.astype(inp['dtype'])
+
+    for _ in range(n_warmup):
+        interp.set_tensor(inp['index'], x); interp.invoke()
+    ts = []
+    for _ in range(n_runs):
+        interp.set_tensor(inp['index'], x)
+        t0 = time.perf_counter(); interp.invoke()
+        ts.append((time.perf_counter() - t0) * 1000.0)
+        _ = interp.get_tensor(out['index'])
+    ts = np.array(ts)
+    res = dict(label=label, backend="tflite-cpu", mean_ms=float(ts.mean()),
+               std_ms=float(ts.std()), p50_ms=float(np.percentile(ts, 50)),
+               p95_ms=float(np.percentile(ts, 95)), n_runs=n_runs)
+    print(f"[tflite   ] {label:18s} mean {res['mean_ms']:.3f} ms  "
+          f"(p50 {res['p50_ms']:.3f}, p95 {res['p95_ms']:.3f})")
+    return res
