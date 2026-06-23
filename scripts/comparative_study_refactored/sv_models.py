@@ -154,9 +154,9 @@ def train_1d_arcface(X_train, y_train, X_val, y_val, cfg: SVConfig, num_speakers
     """1D CNN + ArcFace. Returns the d-vector backbone (embedding model)."""
     backbone = build_1d_backbone(cfg.N_FRAMES, cfg.N_MFCC, cfg.EMBEDDING_DIM)
     arc = ArcFaceLayer(num_speakers, scale=cfg.ARCFACE_SCALE, margin=cfg.ARCFACE_MARGIN)
-    backbone, _ = _train_arcface_loop(backbone, arc, X_train, y_train, X_val, y_val,
-                                      cfg, ckpt, cosine_lr=True)
-    return backbone   # backbone IS the d-vector extractor
+    backbone, history = _train_arcface_loop(backbone, arc, X_train, y_train, X_val, y_val,
+                                            cfg, ckpt, cosine_lr=True)
+    return backbone, history   # backbone IS the d-vector extractor
 
 
 def train_1d_softmax(X_train, y_train, X_val, y_val, cfg: SVConfig, num_speakers,
@@ -172,15 +172,15 @@ def train_1d_softmax(X_train, y_train, X_val, y_val, cfg: SVConfig, num_speakers
     clf.compile(optimizer=keras.optimizers.Adam(learning_rate=cfg.LEARNING_RATE,
                                                 weight_decay=1e-4),
                 loss='sparse_categorical_crossentropy', metrics=['accuracy'])
-    clf.fit(X_train, y_train, validation_data=(X_val, y_val),
-            epochs=cfg.EPOCHS, batch_size=cfg.BATCH_SIZE,
-            callbacks=_fit_callbacks(ckpt), verbose=1)
+    h = clf.fit(X_train, y_train, validation_data=(X_val, y_val),
+                epochs=cfg.EPOCHS, batch_size=cfg.BATCH_SIZE,
+                callbacks=_fit_callbacks(ckpt), verbose=1)
 
     # d-vector model = up to the 'embedding' dense layer
     dvec = keras.Model(backbone.input,
                        backbone.get_layer('embedding').output,
                        name='dvector_1d_softmax')
-    return dvec
+    return dvec, h.history
 
 
 def train_2d_softmax(X_train, y_train, X_val, y_val, cfg: SVConfig, num_speakers,
@@ -196,12 +196,12 @@ def train_2d_softmax(X_train, y_train, X_val, y_val, cfg: SVConfig, num_speakers
 
     clf.compile(optimizer=keras.optimizers.Adam(learning_rate=cfg.LEARNING_RATE),
                 loss="sparse_categorical_crossentropy", metrics=["accuracy"])
-    clf.fit(X_train_4d, y_train, validation_data=(X_val_4d, y_val),
-            epochs=cfg.EPOCHS, batch_size=cfg.BATCH_SIZE,
-            callbacks=_fit_callbacks(ckpt), verbose=1)
+    h = clf.fit(X_train_4d, y_train, validation_data=(X_val_4d, y_val),
+                epochs=cfg.EPOCHS, batch_size=cfg.BATCH_SIZE,
+                callbacks=_fit_callbacks(ckpt), verbose=1)
 
     # d-vector model = the backbone (flatten output), head stripped
-    return backbone
+    return backbone, h.history
 
 
 def train_2d_arcface(X_train, y_train, X_val, y_val, cfg: SVConfig, num_speakers,
@@ -212,9 +212,9 @@ def train_2d_arcface(X_train, y_train, X_val, y_val, cfg: SVConfig, num_speakers
 
     backbone = build_2d_backbone(input_shape)
     arc = ArcFaceLayer(num_speakers, scale=cfg.ARCFACE_SCALE, margin=cfg.ARCFACE_MARGIN)
-    backbone, _ = _train_arcface_loop(backbone, arc, X_train_4d, y_train,
-                                      X_val_4d, y_val, cfg, ckpt, cosine_lr=False)
-    return backbone
+    backbone, history = _train_arcface_loop(backbone, arc, X_train_4d, y_train,
+                                            X_val_4d, y_val, cfg, ckpt, cosine_lr=False)
+    return backbone, history
 
 
 # ============================================================================

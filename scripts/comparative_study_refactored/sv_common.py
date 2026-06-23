@@ -74,7 +74,7 @@ class SVConfig:
 
     # Training parameters
     BATCH_SIZE: int = 64
-    EPOCHS: int = 150
+    EPOCHS: int = 200
     LEARNING_RATE: float = 0.0005
 
     # ArcFace parameters (ignored by softmax notebooks)
@@ -600,16 +600,22 @@ class _nullcontext:
 # Robust variants used by the standalone inference-timing notebook
 # ----------------------------------------------------------------------------
 
-def benchmark_keras_cpu(model, input_shape, n_warmup=10, n_runs=200, label=""):
+def benchmark_keras_cpu(model, input_shape, n_warmup=10, n_runs=1000, label="",
+                        input_seed=0):
     """
     Time a Keras model's single-sample inference on CPU — works even inside a
     GPU runtime by CLONING the weights into a CPU-resident copy of the model.
-    This is the reliable way to get a CPU number without restarting Colab.
+
+    input_seed: fixes the random seed used to generate the dummy input, so the
+    SAME input tensor is applied when comparing multiple models (per supervisor
+    request). Pass the same input_seed to every call in a comparison run.
     """
+    rng = np.random.default_rng(input_seed)
+    x_np = rng.standard_normal((1, *input_shape)).astype(np.float32)
     with tf.device('/CPU:0'):
         cpu_model = keras.models.clone_model(model)
         cpu_model.set_weights(model.get_weights())
-        x = tf.constant(np.random.randn(1, *input_shape).astype(np.float32))
+        x = tf.constant(x_np)
         for _ in range(n_warmup):
             _ = cpu_model(x, training=False)
         ts = []
@@ -620,9 +626,11 @@ def benchmark_keras_cpu(model, input_shape, n_warmup=10, n_runs=200, label=""):
     ts = np.array(ts)
     res = dict(label=label, backend="keras-cpu", mean_ms=float(ts.mean()),
                std_ms=float(ts.std()), p50_ms=float(np.percentile(ts, 50)),
-               p95_ms=float(np.percentile(ts, 95)), n_runs=n_runs)
+               p95_ms=float(np.percentile(ts, 95)), n_runs=n_runs,
+               input_seed=input_seed)
     print(f"[keras-cpu] {label:18s} mean {res['mean_ms']:.3f} ms  "
-          f"(p50 {res['p50_ms']:.3f}, p95 {res['p95_ms']:.3f})")
+          f"(std {res['std_ms']:.3f}, p50 {res['p50_ms']:.3f}, "
+          f"p95 {res['p95_ms']:.3f})  [n={n_runs}, seed={input_seed}]")
     return res
 
 
@@ -642,12 +650,17 @@ def convert_to_tflite_dynamic(model, out_path):
     return tfl
 
 
-def benchmark_tflite(tflite_path, n_warmup=10, n_runs=200, label=""):
+def benchmark_tflite(tflite_path, n_warmup=10, n_runs=1000, label="",
+                     input_seed=0):
     """
     Time a TFLite model's single-sample inference via the interpreter (CPU).
     INT8 is what actually runs on the microcontroller, so this is the closest
     Colab proxy to on-device latency. Input shape is read from the model.
+
+    input_seed: same contract as benchmark_keras_cpu — fixes the dummy input so
+    the same tensor is used when comparing models head-to-head.
     """
+    rng = np.random.default_rng(input_seed)
     interp = tf.lite.Interpreter(model_path=tflite_path)
     inp = interp.get_input_details()[0]
     shape = list(inp['shape']); shape[0] = 1
@@ -656,7 +669,7 @@ def benchmark_tflite(tflite_path, n_warmup=10, n_runs=200, label=""):
     inp = interp.get_input_details()[0]
     out = interp.get_output_details()[0]
 
-    x = np.random.randn(*inp['shape']).astype(np.float32)
+    x = rng.standard_normal(inp['shape']).astype(np.float32)
     if inp['dtype'] != np.float32:        # full-int8 case (not used by dynamic PTQ)
         x = x.astype(inp['dtype'])
 
@@ -671,7 +684,113 @@ def benchmark_tflite(tflite_path, n_warmup=10, n_runs=200, label=""):
     ts = np.array(ts)
     res = dict(label=label, backend="tflite-cpu", mean_ms=float(ts.mean()),
                std_ms=float(ts.std()), p50_ms=float(np.percentile(ts, 50)),
-               p95_ms=float(np.percentile(ts, 95)), n_runs=n_runs)
+               p95_ms=float(np.percentile(ts, 95)), n_runs=n_runs,
+               input_seed=input_seed)
     print(f"[tflite   ] {label:18s} mean {res['mean_ms']:.3f} ms  "
-          f"(p50 {res['p50_ms']:.3f}, p95 {res['p95_ms']:.3f})")
+          f"(std {res['std_ms']:.3f}, p50 {res['p50_ms']:.3f}, "
+          f"p95 {res['p95_ms']:.3f})  [n={n_runs}, seed={input_seed}]")
     return res
+
+
+# ============================================================================
+# MULTI-SEED REPEAT  (mean +/- std for robust claims)
+# ============================================================================
+
+def run_multiseed(train_fn, X_train, y_train, X_val, y_val, mfcc_mean, mfcc_std,
+                  cfg, num_speakers, seeds=(42, 1, 7), n_values=(1, 8, 16),
+                  label="", threshold_mode="eer_on_test", emb_val_fn=None):
+    """
+    Train the SAME model once per seed and aggregate the Table-4 metrics as
+    mean +/- std across seeds, so claims rest on more than a single run.
+
+    train_fn  : one of the sv_models.train_* functions
+    seeds     : iterable of integer seeds (one full retrain each)
+    Returns   : (summary_df  -> per-n mean & std for accuracy/f1/eer/auc,
+                 raw_df      -> every (seed, n) row)
+    """
+    per_run = []
+    for s in seeds:
+        print(f"\n########## {label} | seed={s} ##########")
+        cfg.SEED = s
+        cfg.seed_everything()
+
+        model = train_fn(X_train, y_train, X_val, y_val, cfg, num_speakers)
+        if isinstance(model, tuple):      # train_* now return (model, history)
+            model = model[0]
+        emb_test, y_test, _ = load_test_clean_embeddings(
+            model, mfcc_mean, mfcc_std, cfg)
+
+        kwargs = dict(n_values=n_values, label=f"{label} (seed {s})",
+                      threshold_mode=threshold_mode)
+        if threshold_mode == "global_tau":
+            if emb_val_fn is None:
+                raise ValueError("global_tau mode needs emb_val_fn to make val embeddings.")
+            kwargs["emb_val"] = emb_val_fn(model, X_val)
+            kwargs["y_val"] = y_val
+
+        df = evaluate_full_table4(emb_test, y_test, **kwargs)
+        df["seed"] = s
+        per_run.append(df)
+
+    raw_df = pd.concat(per_run, ignore_index=True)
+    metrics = ["accuracy", "f1", "eer", "auc"]
+    agg = raw_df.groupby("n")[metrics].agg(["mean", "std"])
+    agg.columns = [f"{m}_{stat}" for m, stat in agg.columns]
+    summary_df = agg.reset_index()
+    summary_df.insert(0, "model", label)
+
+    print(f"\n{'='*72}\n{label} — mean +/- std over seeds {tuple(seeds)}\n{'='*72}")
+    for _, r in summary_df.iterrows():
+        print(f"  n={int(r['n']):>2}  "
+              f"EER {r['eer_mean']:.1%} +/- {r['eer_std']:.1%}   "
+              f"AUC {r['auc_mean']:.3f} +/- {r['auc_std']:.3f}   "
+              f"Acc {r['accuracy_mean']:.3f} +/- {r['accuracy_std']:.3f}   "
+              f"F1 {r['f1_mean']:.3f} +/- {r['f1_std']:.3f}")
+    return summary_df, raw_df
+
+
+def combine_multiseed(named_summaries):
+    """Stack multiple run_multiseed summary_dfs into one comparison table."""
+    return (pd.concat(named_summaries.values(), ignore_index=True)
+            .sort_values(["n", "model"]).reset_index(drop=True))
+
+
+# ============================================================================
+# LOSS-CURVE PLOTTING  (train vs val, all four models)
+# ============================================================================
+
+def plot_loss_curves(histories, save_path=None, ncols=2):
+    """
+    Plot training vs validation loss for one or more models.
+
+    histories: dict {model_label: history} where history is either a Keras
+               History.history dict or the dict returned by _train_arcface_loop
+               (both expose 'loss' and 'val_loss').
+
+    save_path: if given, saves the figure (e.g. '.../loss_curves.png', dpi=150).
+    """
+    import matplotlib.pyplot as plt
+    n = len(histories)
+    nrows = (n + ncols - 1) // ncols
+    fig, axes = plt.subplots(nrows, ncols, figsize=(6 * ncols, 4 * nrows),
+                             squeeze=False)
+    axes = axes.flatten()
+
+    for ax, (label, h) in zip(axes, histories.items()):
+        ax.plot(h['loss'], label='train')
+        ax.plot(h['val_loss'], label='validation')
+        best = int(np.argmin(h['val_loss']))
+        ax.axvline(best, ls='--', c='grey', lw=1,
+                   label=f'best val (epoch {best+1})')
+        ax.set_title(label)
+        ax.set_xlabel('epoch'); ax.set_ylabel('loss')
+        ax.legend(); ax.grid(alpha=0.3)
+
+    for ax in axes[n:]:        # hide any unused panels
+        ax.axis('off')
+
+    fig.tight_layout()
+    if save_path:
+        fig.savefig(save_path, dpi=150, bbox_inches='tight')
+        print(f"saved {save_path}")
+    return fig
