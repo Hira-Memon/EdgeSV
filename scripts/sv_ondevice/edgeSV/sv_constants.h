@@ -1,0 +1,18 @@
+// edgesv
+// EER n=1/8/16: 13.99 / 10.09 / 9.37
+#ifndef SV_CONSTANTS_H
+#define SV_CONSTANTS_H
+
+#define SV_N_FRAMES       80
+#define SV_N_MFCC         13
+#define SV_N_MELS         40
+#define SV_SAMPLE_RATE    16000
+#define SV_N_FFT          400
+#define SV_HOP_LENGTH     160
+#define SV_EMBEDDING_DIM  64
+#define SV_THRESHOLD      0.359609f
+
+const float sv_mfcc_mean[SV_N_MFCC] = {-225.61222839f, 54.06833267f, 5.47763252f, 18.58053398f, 1.48878920f, 2.22106481f, -1.93879151f, -1.21059394f, -0.14247854f, -0.73808920f, -0.61622220f, -0.69313163f, 0.27768713f};
+const float sv_mfcc_std[SV_N_MFCC]  = {78.32034302f, 41.90471649f, 21.40560150f, 18.55376244f, 14.88081169f, 11.71873856f, 10.69630337f, 9.90707302f, 8.49649334f, 7.92440653f, 7.01924229f, 7.03814602f, 6.29901361f};
+
+#endif

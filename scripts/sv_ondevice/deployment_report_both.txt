@@ -1,0 +1,57 @@
+
+Below are both reports at minimum tensor arena, with equal runs for each phase (i.e. 100)
+
+########## EDGESV DEPLOYMENT REPORT ##########
+board : Arduino Nano 33 BLE Sense (nRF52840, M4F @ 64 MHz)
+stage : STEP 3 — fully on-device
+model : 32416 B, embedding 64-dim, threshold 0.359609
+input : 80 x 13 MFCC from 12800 samples (0.8 s @ 16 kHz)
+--- MEMORY ---
+  model (flash)     : 32416 B (31.7 KB)
+  mfcc tables(flash): ~5900 B
+  tensor arena      : 9000 B
+  audio buffer      : 25600 B
+  melspec           : 12800 B
+  fft + power       : 5124 B
+  mfcc output       : 4160 B
+  embeddings x3     : 768 B  (64-dim)
+  STATIC SRAM       : 58476 B (57.1 KB) = 22.3% of 256 KB
+  heap cur/max      : 3102 / 3950 B
+--- TIMING ---
+  T_capture: 800.0 ms   (fixed: 0.8 s of audio)
+  T_mfcc  : 155.799 ms  sd 0.204  min 155.372  max 156.335   (100 runs)
+  T_phi_f : 55.988 ms  sd 0.090  min 55.896  max 56.277   (100 runs)
+  T_cosine: 28.320 us  sd 5.453  min 26.000  max 56.000   (100 runs, 64-dim)
+########## END REPORT ##########
+
+########## TINYSV DEPLOYMENT REPORT ##########
+board : Arduino Nano 33 BLE Sense (nRF52840, M4F @ 64 MHz)
+stage : STEP 3 — fully on-device
+model : 33176 B, embedding 448-dim, threshold 0.299090
+input : 80 x 13 MFCC from 12800 samples (0.8 s @ 16 kHz)
+--- MEMORY ---
+  model (flash)     : 33176 B (32.4 KB)
+  mfcc tables(flash): ~5900 B
+  tensor arena      : 12500 B
+  audio buffer      : 25600 B
+  melspec           : 12800 B
+  fft + power       : 5124 B
+  mfcc output       : 4160 B
+  embeddings x3     : 5376 B  (448-dim)
+  STATIC SRAM       : 66584 B (65.0 KB) = 25.4% of 256 KB
+  heap cur/max      : 3102 / 3950 B
+--- TIMING ---
+  T_capture: 800.0 ms   (fixed: 0.8 s of audio)
+  T_mfcc  : 156.353 ms  sd 0.152  min 156.128  max 156.725   (100 runs)
+  T_phi_f : 80.591 ms  sd 0.102  min 80.448  max 80.865   (100 runs)
+  T_cosine: 123.040 us  sd 10.585  min 116.000  max 145.000   (100 runs, 448-dim)
+########## END REPORT ##########
+
+Extra notes:
+T_mfcc and T_phi_f are unchanged, differences are under 1%, just more runs averaging better. Use the new values.
+
+T_cosine rose ~9.5 µs on both. That's the measurement method, not the code. Before, the loop body was timed 1000× inside one micros() window; now each call is timed separately, so every measurement carries one micros() call pair of overhead. Identical offset on both models confirms it's fixed overhead.
+
+The new numbers include that overhead; the old ones didn't. Both are tiny (0.05% and 0.15% of total compute). I'd report the new ones for consistency with the other rows as you suggested.
+
+The sd/min/max spread on T_cosine (EdgeSV max 56 µs vs min 26 µs) is timer granularity at this scale, as expected. 

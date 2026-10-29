@@ -1,0 +1,48 @@
+==============================================
+Speaker Verification - STEP 3 - fully on-device
+==============================================
+embedding dim : 64
+threshold     : 0.359609
+model bytes   : 32416
+^ check these match the header pair you intended.
+microphone OK
+model OK
+--- MEMORY ---
+  model (flash)     : 32416 B (31.7 KB)
+  mfcc tables(flash): ~5900 B
+  tensor arena      : 32768 B
+  audio buffer      : 25600 B
+  melspec           : 12800 B
+  fft + power       : 5124 B
+  mfcc output       : 4160 B
+  embeddings x3     : 768 B  (64-dim)
+  STATIC SRAM       : 82244 B (80.3 KB) = 31.4% of 256 KB
+  heap cur/max      : 3102 / 3950 B
+
+E enroll | F finalize | V verify | R reset | S status
+B report | M memory | T infer | X mfcc | K cosine
+
+
+########## DEPLOYMENT REPORT ##########
+board : Arduino Nano 33 BLE Sense (nRF52840, M4F @ 64 MHz)
+stage : STEP 3 — fully on-device
+model : 32416 B, embedding 64-dim, threshold 0.359609
+input : 80 x 13 MFCC from 12800 samples (0.8 s @ 16 kHz)
+--- MEMORY ---
+  model (flash)     : 32416 B (31.7 KB)
+  mfcc tables(flash): ~5900 B
+  tensor arena      : 32768 B
+  audio buffer      : 25600 B
+  melspec           : 12800 B
+  fft + power       : 5124 B
+  mfcc output       : 4160 B
+  embeddings x3     : 768 B  (64-dim)
+  STATIC SRAM       : 82244 B (80.3 KB) = 31.4% of 256 KB
+  heap cur/max      : 3102 / 3950 B
+--- TIMING ---
+  T_capture: 800.0 ms   (fixed: 0.8 s of audio)
+  T_mfcc  : 157.099 ms  min 156.908  max 157.423   (20 runs)
+  T_phi_f : 56.225 ms  sd 0.091  min 56.097  max 56.542   (100 runs)
+  T_cosine: 19.025 us  (1000 runs, 64-dim)
+########## END REPORT ##########
+
