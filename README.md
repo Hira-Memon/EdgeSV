@@ -14,9 +14,9 @@ as of 2026-10-28, also tagged `pre-cleanup-2026-10-28`).
 
 | Paper | Folder |
 |---|---|
-| Sec. 3–4: architecture (Table 1), comparison of the four extractors (Tables 2–3) | `scripts/comparative_study_refactored/` — start with `REFACTOR_GUIDE.md`. `sv_models.py` defines all four models. The EdgeSV row of Table 2 comes from `scripts/table5_rerun/`. |
+| Sec. 3–4: architecture (Table 1), comparison of the four extractors (Tables 2–3) | `scripts/comparative_study_refactored/` — start with `REFACTOR_GUIDE.md`. `sv_models.py` defines all four models. The EdgeSV row of Table 2 comes from `scripts/quantization_compact_mode/`. |
 | Sec. 4.5.3: 1D vs 2D CNN on Dogs-vs-Cats (Table 4) | `scripts/1D_2D_Dogs_Cats/` |
-| Sec. 5.2: FP32 vs full-integer INT8 and compact mode vs max-similarity (Table 5) | `scripts/table5_rerun/table5_rerun.ipynb` — three EdgeSV training runs (seeds 42, 1, 7), each scored in FP32 and full-integer INT8 (FP32 I/O), with max-similarity and compact-mode scoring on identical trials. Per-seed results in the `*_raw.csv` files next to it. |
+| Sec. 5.2: FP32 vs full-integer INT8 and compact mode vs max-similarity (Table 5) | `scripts/quantization_compact_mode/edgesv_quantization_compact_mode.ipynb` — three EdgeSV training runs (seeds 42, 1, 7), each scored in FP32 and full-integer INT8 (FP32 I/O), with max-similarity and compact-mode scoring on identical trials. Per-seed results in the `*_raw.csv` files next to it. |
 | Sec. 5.2.3: model size (Table 6) | `scripts/sv_ondevice/step2_quantize.ipynb`, `scripts/comparative_study_refactored/sv_inference_timing.ipynb` |
 | Sec. 5.3: on-device memory and latency (Tables 7–8) | `scripts/sv_ondevice/` — `step1_identify_keras.ipynb` → `step2_quantize.ipynb` → `sv_ondevice.ino`. Header pairs for each model in `edgeSV/` and `tinySV/`; measured results in `deployment_report_both.txt`. |
 | Appendix A: MFCC front-end sweep (Table A1, Figure A1) | `scripts/mfcc_size_study/` — `sv_driver_SWEEP_STUDY.ipynb` (Cell 8a) holds the run behind Table A1; `pareto_by_n.py` draws Figure A1. |
