@@ -1,5 +1,13 @@
 # CLAUDE.md
 
+> **Cleanup 2026-10-28:** `main` now holds only what the paper uses (see README.md).
+> Everything else mentioned below — `ecapa_study/`, `deployment/`, `model/prev/`,
+> `tinySV_comparison/`, the `ArcFace_Loss_*` notebooks, `data/wav/`, etc. — lives on
+> the `misc` branch. The latest `sv_common.py` / `sv_models.py` / `sv_ecapa.py`
+> (formerly `ecapa_study/v4/`) are now in `scripts/mfcc_size_study/`. The paper's
+> deployment numbers come from `scripts/sv_ondevice/`; Table 5, the compact-mode results
+> and the EdgeSV row of Table 2 come from `scripts/table5_rerun/table5_rerun.ipynb`.
+
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
 ## What this is
