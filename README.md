@@ -21,6 +21,7 @@ as of 2026-10-28, also tagged `pre-cleanup-2026-10-28`).
 | Sec. 5.3: on-device memory and latency (Tables 7–8) | `scripts/sv_ondevice/` — `step1_identify_keras.ipynb` → `step2_quantize.ipynb` → `sv_ondevice.ino`. Header pairs for each model in `edgeSV/` and `tinySV/`; measured results in `deployment_report_both.txt`. |
 | Appendix A: MFCC front-end sweep (Table A1, Figure A1) | `scripts/mfcc_size_study/` — `sv_driver_SWEEP_STUDY.ipynb` (Cell 8a) holds the run behind Table A1; `pareto_by_n.py` draws Figure A1. |
 | Trained models | `model/sweep_models/` — the four comparison models and the twelve sweep configurations (Keras). |
+| Trained models behind Table 5 and the EdgeSV row of Table 2 | `model/edgesv_seeds/`: the three EdgeSV models (seeds 42, 1, 7) evaluated in `scripts/quantization_compact_mode/`. Load with `keras.models.load_model(path, compile=False)`. |
 
 ## Running
 
